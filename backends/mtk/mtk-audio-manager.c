@@ -302,6 +302,48 @@ apply_route(AudioManagerBackend *backend,
 }
 
 static gint
+reset_route(AudioManagerBackend *backend,
+            const gchar *route)
+{
+    gint ret;
+
+    if (route == NULL || *route == '\0')
+        return 0;
+    if (backend->route_refs != NULL)
+        g_hash_table_remove(backend->route_refs, route);
+
+    ret = audio_route_set_apply_list(backend->device_config->routes,
+                                     backend->card, route, "turnoff");
+    if (ret == -ENOENT)
+        return 0;
+    return ret;
+}
+
+static gint
+reset_call_routes(AudioManagerBackend *backend)
+{
+    gint ret = 0;
+    gint tmp;
+
+    tmp = reset_route(backend, backend->config->modem_uplink);
+    if (tmp < 0)
+        ret = tmp;
+
+    tmp = reset_route(backend, backend->config->modem_downlink);
+    if (tmp < 0 && ret == 0)
+        ret = tmp;
+
+    if (g_strcmp0(backend->config->speaker_modem_downlink,
+                  backend->config->modem_downlink) != 0) {
+        tmp = reset_route(backend, backend->config->speaker_modem_downlink);
+        if (tmp < 0 && ret == 0)
+            ret = tmp;
+    }
+
+    return ret;
+}
+
+static gint
 apply_playback_scenario(AudioManagerBackend *backend,
                         const gchar *control,
                         gboolean enabled)
@@ -1078,6 +1120,7 @@ mtk_backend_recover_speech(MtkSpeech *speech,
     AudioManagerBackend *backend = user_data;
     AudioManagerOutputDevice speech_output;
     AudioManagerInputDevice speech_input;
+    const gchar *downlink_route = NULL;
     gint ret;
 
     if (backend == NULL || speech == NULL)
@@ -1087,14 +1130,18 @@ mtk_backend_recover_speech(MtkSpeech *speech,
 
     if (backend->call_transport == AUDIO_MANAGER_CALL_TRANSPORT_HOSTLESS &&
         backend->output_device != AUDIO_MANAGER_OUTPUT_BLUETOOTH) {
-        apply_route(backend, modem_downlink_route(backend, backend->output_device), FALSE);
+        downlink_route = modem_downlink_route(backend, backend->output_device);
+
+        apply_route(backend, downlink_route, FALSE);
         apply_route(backend, backend->config->modem_uplink, FALSE);
 
         ret = apply_route(backend, backend->config->modem_uplink, TRUE);
-        if (ret < 0)
+        if (ret < 0) {
+            apply_route(backend, downlink_route, TRUE);
             return ret;
+        }
 
-        ret = apply_route(backend, modem_downlink_route(backend, backend->output_device), TRUE);
+        ret = apply_route(backend, downlink_route, TRUE);
         if (ret < 0) {
             apply_route(backend, backend->config->modem_uplink, FALSE);
             return ret;
@@ -1114,7 +1161,7 @@ mtk_backend_recover_speech(MtkSpeech *speech,
     if (ret < 0) {
         if (backend->call_transport == AUDIO_MANAGER_CALL_TRANSPORT_HOSTLESS &&
             backend->output_device != AUDIO_MANAGER_OUTPUT_BLUETOOTH) {
-            apply_route(backend, modem_downlink_route(backend, backend->output_device), FALSE);
+            apply_route(backend, downlink_route, FALSE);
             apply_route(backend, backend->config->modem_uplink, FALSE);
         }
         return ret;
@@ -2035,6 +2082,16 @@ mtk_backend_call_start(AudioManagerBackend *backend,
         direct = backend->output_device != AUDIO_MANAGER_OUTPUT_BLUETOOTH;
         if (direct) {
             downlink_route = modem_downlink_route(backend, backend->output_device);
+
+            /*
+             * Routes are reference counted by name and a separate speaker
+             * downlink is a second name for the same hardware, so a count left
+             * behind keeps every later turnoff from reaching the card.
+             */
+            ret = reset_call_routes(backend);
+            if (ret < 0)
+                return ret;
+
             ret = apply_route(backend, backend->config->modem_uplink, TRUE);
             if (ret < 0)
                 return ret;
@@ -2119,11 +2176,7 @@ mtk_backend_call_stop(AudioManagerBackend *backend)
 
     if (backend->call_transport == AUDIO_MANAGER_CALL_TRANSPORT_HOSTLESS &&
         backend->output_device != AUDIO_MANAGER_OUTPUT_BLUETOOTH) {
-        tmp = apply_route(backend, modem_downlink_route(backend, backend->output_device), FALSE);
-        if (tmp < 0 && ret == 0)
-            ret = tmp;
-
-        tmp = apply_route(backend, backend->config->modem_uplink, FALSE);
+        tmp = reset_call_routes(backend);
         if (tmp < 0 && ret == 0)
             ret = tmp;
     }
